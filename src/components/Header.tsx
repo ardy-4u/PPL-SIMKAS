@@ -117,15 +117,17 @@ export const Header: React.FC<HeaderProps> = ({ toggleMobileMenu }) => {
       </div>
 
       <div className="flex items-center gap-2.5 md:gap-4">
-        {/* Simulasi MySQL / DB Center */}
-        <button
-          onClick={() => setIsDbModalOpen(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold shadow-sm transition"
-          title="Pusat Database & SQL Simulator"
-        >
-          <Database className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="hidden sm:inline">MySQL / DB Center</span>
-        </button>
+        {/* Simulasi MySQL / DB Center (Khusus Pengurus) */}
+        {role === 'admin' && (
+          <button
+            onClick={() => setIsDbModalOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold shadow-sm transition"
+            title="Pusat Database & SQL Simulator"
+          >
+            <Database className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden sm:inline">MySQL / DB Center</span>
+          </button>
+        )}
 
         {/* Notifikasi Dropdown */}
         <div className="relative" ref={dropdownRef}>
