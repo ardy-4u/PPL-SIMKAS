@@ -544,6 +544,21 @@ export const INITIAL_KEUANGAN: Keuangan[] = [
 
 export const INITIAL_PELANGGARAN: PelanggaranRecord[] = [
   {
+    id: 'pel-s1-1',
+    santriId: 's1',
+    santriNama: 'David Febrianto',
+    nis: '230411100062',
+    kamar: 'A-01',
+    jenisPelanggaran: 'Terlambat Mengikuti Kajian Kitab Ta\'lim Muta\'allim',
+    kategori: 'ringan',
+    poin: 5,
+    tanggal: '2026-05-19',
+    bentukHukuman: 'Membaca Surat Yasin & Membersihkan Area Serambi Masjid',
+    statusHukuman: 'proses',
+    catatan: 'Terlambat 20 menit karena baru pulang praktikum kampus.',
+    dicatatOleh: 'Divisi Keamanan & Asatidz'
+  },
+  {
     id: 'pel-1',
     santriId: 's5',
     santriNama: 'Yoga Andrian Febriyanto',

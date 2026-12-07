@@ -96,14 +96,38 @@ export interface Keuangan {
   periodeLabel?: string;
 }
 
+export type NotifCategory = 'pembayaran' | 'kegiatan' | 'pelanggaran' | 'sanksi' | 'perizinan' | 'sistem';
+export type NotifTargetRole = 'admin' | 'santri' | 'ortu';
+
+export interface SuratPemberitahuan {
+  nomorSurat: string;
+  perihal: string;
+  isiSurat: string;
+  tanggalSurat: string;
+  penerima: string;
+  santriNama: string;
+  kamar: string;
+  sanksi?: string;
+}
+
 export interface Notifikasi {
   id: string;
   userId?: string;
+  santriId?: string;
+  targetRoles?: NotifTargetRole[];
+  category: NotifCategory;
   title: string;
   message: string;
   type: 'info' | 'success' | 'warning' | 'error';
   timestamp: string;
+  eventDate?: string;
   read: boolean;
+  important?: boolean;
+  actionView?: string;
+  actionLabel?: string;
+  dedupeKey?: string;
+  sanksiInfo?: string;
+  suratPemberitahuan?: SuratPemberitahuan;
 }
 
 // 6. KEDISIPLINAN & PELANGGARAN SANTRI

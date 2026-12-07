@@ -5,6 +5,7 @@ import { Sidebar } from './components/Sidebar';
 import { LoginModal } from './components/LoginModal';
 import { DatabaseModal } from './components/DatabaseModal';
 import { ToastContainer } from './components/ToastContainer';
+import { NotificationModals } from './components/NotificationModals';
 import { DashboardView } from './views/DashboardView';
 import { SantriDataView } from './views/SantriDataView';
 import { KegiatanView } from './views/KegiatanView';
@@ -65,6 +66,7 @@ const MainLayout: React.FC = () => {
       </div>
 
       <LoginModal />
+      <NotificationModals />
       <DatabaseModal />
       <ToastContainer />
     </div>

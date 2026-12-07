@@ -1,6 +1,14 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { Role, User, Santri, Kegiatan, AbsensiRecord, Perizinan, Keuangan, Notifikasi, PelanggaranRecord, StatusHukuman, KasOperasional } from '../types/simkas';
 import { INITIAL_SANTRI, INITIAL_KEGIATAN, INITIAL_ABSENSI, INITIAL_PERIZINAN, INITIAL_KEUANGAN, INITIAL_PELANGGARAN, INITIAL_KAS_OPERASIONAL } from '../data/initialData';
+import {
+  computeAdminPendingNotifications,
+  computeOverdueNotificationsForSantri,
+  computePelanggaranAndSanksiNotifications,
+  filterNotifikasisByRole,
+  formatNowTimestamp,
+  formatTodayDate,
+} from '../utils/notificationHelpers';
 
 interface Toast {
   id: string;
@@ -59,7 +67,14 @@ interface SimkasContextType {
   deleteKasOperasional: (id: string) => void;
   
   // Notifikasi
+  visibleNotifikasis: Notifikasi[];
+  isLoginNotifPopupOpen: boolean;
+  setIsLoginNotifPopupOpen: (open: boolean) => void;
+  selectedNotifForDetail: Notifikasi | null;
+  setSelectedNotifForDetail: (notif: Notifikasi | null) => void;
+  markNotifRead: (id: string) => void;
   markAllNotifRead: () => void;
+  dismissLoginPopup: (markRead?: boolean) => void;
   
   // DB & Demo Utilities
   resetDatabase: () => void;
@@ -122,7 +137,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   });
   
   // Auto-migration to ensure all clients use updated roster (David Febrianto & Kelompok 4 PPL)
-  const DATA_VERSION = 'v7_ppl_kelompok_4';
+  const DATA_VERSION = 'v9_notif_revisi';
   const savedVersion = localStorage.getItem('simkas_version');
   if (savedVersion !== DATA_VERSION) {
     localStorage.setItem('simkas_version', DATA_VERSION);
@@ -132,6 +147,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     localStorage.setItem('simkas_perizinans', JSON.stringify(INITIAL_PERIZINAN));
     localStorage.setItem('simkas_pelanggarans', JSON.stringify(INITIAL_PELANGGARAN));
     localStorage.setItem('simkas_kas_operasionals', JSON.stringify(INITIAL_KAS_OPERASIONAL));
+    localStorage.removeItem('simkas_notifikasis');
   }
 
   const [santris, setSantris] = useState<Santri[]>(() => {
@@ -170,24 +186,30 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return saved ? JSON.parse(saved) : INITIAL_KAS_OPERASIONAL;
   });
 
-  const [notifikasis, setNotifikasis] = useState<Notifikasi[]>([
+  const INITIAL_NOTIFIKASIS: Notifikasi[] = [
     {
-      id: 'n1',
-      title: 'Sistem Diperbarui',
-      message: 'SIMKAS versi 2.0 (PPL Kelompok 4) berhasil diluncurkan.',
+      id: 'n-sys-1',
+      targetRoles: ['santri', 'ortu'],
+      category: 'sistem',
+      title: 'Sistem Diperbarui ke SIMKAS v2.0',
+      message: 'SIMKAS versi 2.0 (PPL Kelompok 4) aktif dengan integrasi notifikasi otomatis dan pemantauan santri real-time.',
       type: 'info',
-      timestamp: 'Baru saja',
-      read: false
+      timestamp: 'Hari ini',
+      read: false,
+      important: false,
+      actionView: 'dashboard',
+      dedupeKey: 'sys-v2-launch',
     },
-    {
-      id: 'n2',
-      title: 'Tagihan Baru Terbit',
-      message: 'Tagihan SPP dan Iuran Kas bulan Mei 2026 telah diterbitkan.',
-      type: 'warning',
-      timestamp: '2 jam lalu',
-      read: false
-    }
-  ]);
+  ];
+
+  const [notifikasis, setNotifikasis] = useState<Notifikasi[]>(() => {
+    const saved = localStorage.getItem('simkas_notifikasis');
+    return saved ? JSON.parse(saved) : INITIAL_NOTIFIKASIS;
+  });
+
+  const [isLoginNotifPopupOpen, setIsLoginNotifPopupOpen] = useState<boolean>(false);
+  const [selectedNotifForDetail, setSelectedNotifForDetail] = useState<Notifikasi | null>(null);
+  const lastPopupDismissedRoleRef = useRef<string | null>(null);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -219,6 +241,61 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     localStorage.setItem('simkas_kas_operasionals', JSON.stringify(kasOperasionals));
   }, [kasOperasionals]);
 
+  useEffect(() => {
+    localStorage.setItem('simkas_notifikasis', JSON.stringify(notifikasis));
+  }, [notifikasis]);
+
+  // Automatic Sync: Overdue Payments, Pelanggaran & Sanksi (Santri/Wali), and Pending Approvals (Admin)
+  useEffect(() => {
+    const david = santris.find(s => s.id === 's1');
+    const computedOverdue = david ? computeOverdueNotificationsForSantri(david, keuangans) : [];
+    const computedPelanggaranSanksi = david ? computePelanggaranAndSanksiNotifications(david, pelanggarans) : [];
+    const computedAdminPending = computeAdminPendingNotifications(perizinans, keuangans);
+    const allSynced = [...computedAdminPending, ...computedOverdue, ...computedPelanggaranSanksi];
+
+    const isSyncedId = (id: string) =>
+      id.startsWith('notif-overdue-') ||
+      id.startsWith('notif-pel-') ||
+      id.startsWith('notif-sanksi-') ||
+      id.startsWith('notif-admin-');
+
+    setNotifikasis(prev => {
+      const manualItems = prev.filter(n => !isSyncedId(n.id) && n.category !== 'kegiatan');
+      const existingSyncedMap = new Map(
+        prev.filter(n => isSyncedId(n.id)).map(n => [n.id, n])
+      );
+
+      const mergedSynced = allSynced.map(fresh => {
+        const existing = existingSyncedMap.get(fresh.id);
+        if (existing && existing.dedupeKey === fresh.dedupeKey) {
+          return { ...fresh, read: existing.read };
+        }
+        return fresh;
+      });
+
+      const nextList = [...mergedSynced, ...manualItems];
+      if (JSON.stringify(prev) === JSON.stringify(nextList)) return prev;
+      return nextList;
+    });
+  }, [keuangans, pelanggarans, perizinans, santris]);
+
+  const currentUser = USERS[role];
+
+  const visibleNotifikasis = useMemo(
+    () => filterNotifikasisByRole(notifikasis, role, currentUser.id),
+    [notifikasis, role, currentUser.id]
+  );
+
+  // Automatic Login Notification Popup Trigger
+  useEffect(() => {
+    if (!isLoggedIn || isLoginModalOpen) return;
+    const unreadImportant = visibleNotifikasis.filter(n => !n.read && n.important);
+    const signature = `${role}:${unreadImportant.map(n => n.id).join(',')}`;
+    if (unreadImportant.length > 0 && lastPopupDismissedRoleRef.current !== signature) {
+      setIsLoginNotifPopupOpen(true);
+    }
+  }, [isLoggedIn, isLoginModalOpen, role, visibleNotifikasis]);
+
   const showToast = (message: string, type: 'info' | 'success' | 'warning' | 'error' = 'info') => {
     const id = Date.now().toString();
     setToasts(prev => [...prev, { id, message, type }]);
@@ -228,6 +305,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const setRole = (newRole: Role) => {
+    lastPopupDismissedRoleRef.current = null;
     setRoleState(newRole);
     localStorage.setItem('simkas_role', newRole);
     const roleNames: Record<Role, string> = {
@@ -242,6 +320,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const trimEmail = email.trim().toLowerCase();
     
     if (trimEmail === 'jauhari@trunojoyo.ac.id' && pass === 'admin123') {
+      lastPopupDismissedRoleRef.current = null;
       setRoleState('admin');
       setIsLoggedIn(true);
       setIsLoginModalOpen(false);
@@ -251,6 +330,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return true;
     }
     if ((trimEmail === 'david@santri.darutthalibin.id' || trimEmail === 'hanif@santri.darutthalibin.id') && pass === 'santri123') {
+      lastPopupDismissedRoleRef.current = null;
       setRoleState('santri');
       setIsLoggedIn(true);
       setIsLoginModalOpen(false);
@@ -260,6 +340,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return true;
     }
     if ((trimEmail === 'rahmat.wali@gmail.com' || trimEmail === 'abdullah.wali@gmail.com') && pass === 'ortu123') {
+      lastPopupDismissedRoleRef.current = null;
       setRoleState('ortu');
       setIsLoggedIn(true);
       setIsLoginModalOpen(false);
@@ -277,7 +358,23 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     window.location.href = '/dashboard.html';
   };
 
-  const currentUser = USERS[role];
+  const pushNotifikasis = (items: Array<Omit<Notifikasi, 'id' | 'timestamp' | 'read'> & { id?: string }>) => {
+    const timestamp = formatNowTimestamp();
+    setNotifikasis(prev => {
+      const existingKeys = new Set(prev.map(n => n.dedupeKey).filter(Boolean));
+      const additions: Notifikasi[] = [];
+      items.forEach((item, idx) => {
+        if (item.dedupeKey && existingKeys.has(item.dedupeKey)) return;
+        additions.push({
+          ...item,
+          id: item.id || `n-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp,
+          read: false,
+        });
+      });
+      return additions.length > 0 ? [...additions, ...prev] : prev;
+    });
+  };
 
   // CRUD Santri
   const addSantri = (newSantriData: Omit<Santri, 'id'>) => {
@@ -335,16 +432,6 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       status: 'hadir',
       dicatatOleh: 'RFID Scanner / QR Code',
     });
-    
-    // Add notif
-    setNotifikasis(prev => [{
-      id: `n-${Date.now()}`,
-      title: 'Scan Absensi Berhasil',
-      message: `${targetSantri.name} hadir pada ${targetKegiatan.nama}.`,
-      type: 'success',
-      timestamp: 'Baru saja',
-      read: false
-    }, ...prev]);
 
     return true;
   };
@@ -365,6 +452,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const verifyIzin = (id: string, approve: boolean, catatan?: string) => {
     const status: 'disetujui' | 'ditolak' = approve ? 'disetujui' : 'ditolak';
+    const target = perizinans.find(iz => iz.id === id);
     setPerizinans(prev => prev.map(iz => {
       if (iz.id === id) {
         return {
@@ -377,6 +465,36 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return iz;
     }));
     showToast(`Pengajuan izin telah ${status.toUpperCase()}`, approve ? 'success' : 'error');
+
+    if (target) {
+      pushNotifikasis([
+        {
+          santriId: target.santriId,
+          targetRoles: ['santri'],
+          category: 'perizinan',
+          title: `Pengajuan Izin ${approve ? 'Disetujui' : 'Ditolak'}`,
+          message: `Izin ${target.jenis} (${target.tglBerangkat} s/d ${target.tglKembali}) telah ${status} oleh pengurus.`,
+          type: approve ? 'success' : 'error',
+          eventDate: target.tglBerangkat,
+          important: !approve,
+          actionView: 'perizinan',
+          actionLabel: 'Lihat Status Izin',
+          dedupeKey: `izin-verify-${id}-${status}-santri`,
+        },
+        {
+          santriId: target.santriId,
+          targetRoles: ['ortu'],
+          category: 'perizinan',
+          title: `Informasi Izin Santri (${target.santriNama})`,
+          message: `Pengajuan izin ${target.jenis} ananda ${target.santriNama} pada ${target.tglBerangkat} s/d ${target.tglKembali} berstatus ${status.toUpperCase()}.`,
+          type: approve ? 'success' : 'warning',
+          eventDate: target.tglBerangkat,
+          actionView: 'perizinan',
+          actionLabel: 'Lihat Izin Santri',
+          dedupeKey: `izin-verify-${id}-${status}-ortu`,
+        }
+      ]);
+    }
   };
 
   // Keuangan
@@ -389,10 +507,29 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
     setKeuangans(prev => [newPem, ...prev]);
     showToast('Bukti pembayaran berhasil diunggah! Menunggu verifikasi bendahara.', 'success');
+
+    const jenisLabel = pembayaranData.jenis === 'kas_santri' ? 'Iuran Kas Santri' : 'SPP';
+    const targetView = pembayaranData.jenis === 'kas_santri' ? 'kas-santri' : 'spp';
+
+    pushNotifikasis([
+      {
+        santriId: pembayaranData.santriId,
+        targetRoles: ['santri', 'ortu'],
+        category: 'pembayaran',
+        title: `Pembayaran ${jenisLabel} Diajukan`,
+        message: `Bukti transfer ${jenisLabel} periode ${pembayaranData.bulan} (Rp ${pembayaranData.jumlah.toLocaleString('id-ID')}) untuk ${pembayaranData.santriNama} sedang menunggu verifikasi bendahara.`,
+        type: 'info',
+        eventDate: pembayaranData.tglBayar,
+        actionView: targetView,
+        actionLabel: 'Lihat Status Pembayaran',
+        dedupeKey: `pay-submit-${id}-user`,
+      }
+    ]);
   };
 
   const verifyPembayaran = (id: string, valid: boolean, catatan?: string) => {
     const status: 'lunas' | 'gagal' = valid ? 'lunas' : 'gagal';
+    const target = keuangans.find(ke => ke.id === id);
     setKeuangans(prev => prev.map(ke => {
       if (ke.id === id) {
         return {
@@ -406,6 +543,44 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return ke;
     }));
     showToast(`Verifikasi pembayaran ${status === 'lunas' ? 'DITERIMA / LUNAS' : 'DITOLAK'}`, valid ? 'success' : 'error');
+
+    if (target) {
+      const jenisLabel = target.jenis === 'kas_santri' ? 'Iuran Kas Santri' : 'SPP';
+      const targetView = target.jenis === 'kas_santri' ? 'kas-santri' : 'spp';
+
+      pushNotifikasis([
+        {
+          santriId: target.santriId,
+          targetRoles: ['santri'],
+          category: 'pembayaran',
+          title: `Pembayaran ${jenisLabel} ${valid ? 'Lunas Terverifikasi' : 'Ditolak'}`,
+          message: valid
+            ? `Pembayaran ${jenisLabel} periode ${target.bulan} sebesar Rp ${target.jumlah.toLocaleString('id-ID')} telah diverifikasi LUNAS.`
+            : `Pembayaran ${jenisLabel} periode ${target.bulan} DITOLAK. Alasan: ${catatan || 'Bukti transfer tidak valid'}. Silakan unggah ulang bukti yang benar.`,
+          type: valid ? 'success' : 'error',
+          eventDate: target.tglBayar,
+          important: !valid,
+          actionView: targetView,
+          actionLabel: valid ? 'Lihat Riwayat Pembayaran' : 'Unggah Ulang Bukti',
+          dedupeKey: `pay-verify-${id}-${status}-santri`,
+        },
+        {
+          santriId: target.santriId,
+          targetRoles: ['ortu'],
+          category: 'pembayaran',
+          title: `Status Pembayaran ${jenisLabel} Ananda ${target.santriNama}`,
+          message: valid
+            ? `Pembayaran ${jenisLabel} ananda ${target.santriNama} periode ${target.bulan} sebesar Rp ${target.jumlah.toLocaleString('id-ID')} telah resmi diverifikasi LUNAS.`
+            : `Pembayaran ${jenisLabel} ananda ${target.santriNama} periode ${target.bulan} DITOLAK oleh bendahara (${catatan || 'Bukti tidak valid'}).`,
+          type: valid ? 'success' : 'error',
+          eventDate: target.tglBayar,
+          important: !valid,
+          actionView: targetView,
+          actionLabel: 'Lihat Rincian Pembayaran',
+          dedupeKey: `pay-verify-${id}-${status}-ortu`,
+        }
+      ]);
+    }
   };
 
   // Kedisiplinan & Pelanggaran Santri
@@ -415,18 +590,56 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setPelanggarans(prev => [newRecord, ...prev]);
     showToast(`Pelanggaran santri ${record.santriNama} (${record.poin} Poin) berhasil dicatat`, 'warning');
 
-    // Notifikasi
-    setNotifikasis(prev => [{
-      id: `n-${Date.now()}`,
-      title: 'Pelanggaran Kedisiplinan Dicatat',
-      message: `${record.santriNama} melakukan pelanggaran "${record.jenisPelanggaran}" (+${record.poin} poin).`,
-      type: 'warning',
-      timestamp: 'Baru saja',
-      read: false
-    }, ...prev]);
+    // For s1 (David Febrianto), pelanggaran & sanksi notifications are automatically synced via useEffect
+    if (record.santriId === 's1') return;
+
+    const targetSantri = santris.find(s => s.id === record.santriId);
+    const waliName = targetSantri?.waliName || 'Wali Santri';
+
+    pushNotifikasis([
+      {
+        santriId: record.santriId,
+        targetRoles: ['santri'],
+        category: 'pelanggaran',
+        title: `Pemberitahuan Pelanggaran & Sanksi (${record.poin} Poin)`,
+        message: `Tercatat pelanggaran "${record.jenisPelanggaran}" pada ${record.tanggal}.${record.catatan ? ` Keterangan: ${record.catatan}` : ''}`,
+        type: 'error',
+        eventDate: record.tanggal,
+        important: true,
+        actionView: 'kedisiplinan',
+        actionLabel: 'Lihat Detail Pelanggaran',
+        sanksiInfo: `${record.bentukHukuman} (Status: Belum Selesai)`,
+        dedupeKey: `pel-${id}-santri`,
+      },
+      {
+        santriId: record.santriId,
+        targetRoles: ['ortu'],
+        category: 'pelanggaran',
+        title: `Laporan Pelanggaran & Sanksi Ananda ${record.santriNama}`,
+        message: `Ananda ${record.santriNama} tercatat melakukan pelanggaran "${record.jenisPelanggaran}" (+${record.poin} poin) pada ${record.tanggal}.${record.catatan ? ` Keterangan: ${record.catatan}` : ''}`,
+        type: 'error',
+        eventDate: record.tanggal,
+        important: true,
+        actionView: 'kedisiplinan',
+        actionLabel: 'Lihat Detail Pelanggaran',
+        sanksiInfo: `${record.bentukHukuman} (Status: Belum Selesai)`,
+        dedupeKey: `pel-${id}-ortu`,
+        suratPemberitahuan: {
+          nomorSurat: `058/KDP-PPM/DT/${new Date().getFullYear()}`,
+          perihal: 'Pemberitahuan Resmi Pelanggaran Tata Tertib & Sanksi Pembinaan',
+          tanggalSurat: formatTodayDate(),
+          penerima: `${waliName} (Wali Santri ${record.santriNama})`,
+          santriNama: record.santriNama,
+          kamar: record.kamar,
+          sanksi: record.bentukHukuman,
+          isiSurat: `Dengan hormat, kami informasikan kepada Bapak/Ibu ${waliName} bahwa ananda ${record.santriNama} (Kamar ${record.kamar}) pada tanggal ${record.tanggal} tercatat melakukan pelanggaran tata tertib pondok kategori ${record.kategori.toUpperCase()} berupa "${record.jenisPelanggaran}" (+${record.poin} poin).\n\nKeterangan: ${record.catatan || '-'}\n\nMohon dukungan Bapak/Ibu Wali Santri untuk turut membimbing ananda agar menaati tata tertib pondok pesantren.`,
+        },
+      }
+    ]);
   };
 
   const updateStatusHukuman = (id: string, status: StatusHukuman, catatan?: string) => {
+    const target = pelanggarans.find(p => p.id === id);
     setPelanggarans(prev => prev.map(p => {
       if (p.id === id) {
         return {
@@ -439,6 +652,41 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return p;
     }));
     showToast(`Status sanksi diubah menjadi: ${status.toUpperCase()}`, 'success');
+
+    if (target && target.santriId !== 's1') {
+      const statusLabel = status === 'selesai' ? 'Selesai Dilaksanakan' : status === 'proses' ? 'Sedang Dijalankan' : 'Belum Dikerjakan';
+      const todayIso = new Date().toISOString().substring(0, 10);
+      pushNotifikasis([
+        {
+          santriId: target.santriId,
+          targetRoles: ['santri'],
+          category: 'sanksi',
+          title: `Pembaruan Status Sanksi: ${statusLabel}`,
+          message: `Sanksi "${target.bentukHukuman}" atas pelanggaran "${target.jenisPelanggaran}" kini berstatus: ${statusLabel}.`,
+          type: status === 'selesai' ? 'success' : 'warning',
+          eventDate: todayIso,
+          important: status !== 'selesai',
+          actionView: 'kedisiplinan',
+          actionLabel: 'Lihat Status Sanksi',
+          sanksiInfo: `${target.bentukHukuman} (${statusLabel})`,
+          dedupeKey: `sanksi-${id}-${status}-santri`,
+        },
+        {
+          santriId: target.santriId,
+          targetRoles: ['ortu'],
+          category: 'sanksi',
+          title: `Status Sanksi Ananda ${target.santriNama}: ${statusLabel}`,
+          message: `Pelaksanaan sanksi "${target.bentukHukuman}" (alasan: ${target.jenisPelanggaran}) untuk ananda ${target.santriNama} kini berstatus: ${statusLabel}.`,
+          type: status === 'selesai' ? 'success' : 'warning',
+          eventDate: todayIso,
+          important: status !== 'selesai',
+          actionView: 'kedisiplinan',
+          actionLabel: 'Lihat Detail Sanksi',
+          sanksiInfo: `${target.bentukHukuman} (${statusLabel})`,
+          dedupeKey: `sanksi-${id}-${status}-ortu`,
+        }
+      ]);
+    }
   };
 
   const deletePelanggaran = (id: string) => {
@@ -459,8 +707,23 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showToast('Transaksi kas operasional telah dihapus', 'info');
   };
 
+  const markNotifRead = (id: string) => {
+    setNotifikasis(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
+  };
+
   const markAllNotifRead = () => {
-    setNotifikasis(prev => prev.map(n => ({ ...n, read: true })));
+    const visibleIds = new Set(visibleNotifikasis.map(n => n.id));
+    setNotifikasis(prev => prev.map(n => visibleIds.has(n.id) ? { ...n, read: true } : n));
+  };
+
+  const dismissLoginPopup = (markRead: boolean = false) => {
+    const unreadImportant = visibleNotifikasis.filter(n => !n.read && n.important);
+    lastPopupDismissedRoleRef.current = `${role}:${unreadImportant.map(n => n.id).join(',')}`;
+    if (markRead && unreadImportant.length > 0) {
+      const idsToMark = new Set(unreadImportant.map(n => n.id));
+      setNotifikasis(prev => prev.map(n => idsToMark.has(n.id) ? { ...n, read: true } : n));
+    }
+    setIsLoginNotifPopupOpen(false);
   };
 
   const resetDatabase = () => {
@@ -471,6 +734,8 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setKeuangans(INITIAL_KEUANGAN);
     setPelanggarans(INITIAL_PELANGGARAN);
     setKasOperasionals(INITIAL_KAS_OPERASIONAL);
+    setNotifikasis(INITIAL_NOTIFIKASIS);
+    lastPopupDismissedRoleRef.current = null;
     showToast('Database direset ke data awal demo PPL (Kelompok 4)', 'warning');
   };
 
@@ -641,6 +906,11 @@ INSERT INTO \`santri\` (\`id_santri\`, \`nis\`, \`nama\`, \`kamar\`, \`angkatan\
       pelanggarans,
       kasOperasionals,
       notifikasis,
+      visibleNotifikasis,
+      isLoginNotifPopupOpen,
+      setIsLoginNotifPopupOpen,
+      selectedNotifForDetail,
+      setSelectedNotifForDetail,
       toasts,
       currentView,
       isDbModalOpen,
@@ -667,7 +937,9 @@ INSERT INTO \`santri\` (\`id_santri\`, \`nis\`, \`nama\`, \`kamar\`, \`angkatan\
       deletePelanggaran,
       addKasOperasional,
       deleteKasOperasional,
+      markNotifRead,
       markAllNotifRead,
+      dismissLoginPopup,
       resetDatabase,
       importDatabaseJson,
       exportDatabaseJson,
