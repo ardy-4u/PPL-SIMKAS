@@ -9,6 +9,50 @@ import {
   formatNowTimestamp,
   formatTodayDate,
 } from '../utils/notificationHelpers';
+import {
+  PortalScope,
+  getActiveRoutePath,
+  resolvePortalScope,
+  syncPortalUrl,
+} from '../utils/portalRouting';
+
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 30_000;
+
+function isRoleAllowedInPortal(candidateRole: string | null, scope: PortalScope): candidateRole is Role {
+  if (scope === 'pengurus') return candidateRole === 'admin';
+  if (scope === 'user') return candidateRole === 'santri' || candidateRole === 'ortu';
+  return false;
+}
+
+function getAuthGuardStorageKey(scope: PortalScope): string {
+  return `simkas_auth_guard_${scope}`;
+}
+
+function readAuthGuardState(scope: PortalScope): { attempts: number; lockoutUntil: number | null } {
+  try {
+    const raw = sessionStorage.getItem(getAuthGuardStorageKey(scope));
+    if (!raw) return { attempts: 0, lockoutUntil: null };
+    const parsed = JSON.parse(raw);
+    const lockoutUntil = typeof parsed.lockoutUntil === 'number' && parsed.lockoutUntil > Date.now()
+      ? parsed.lockoutUntil
+      : null;
+    const attempts = lockoutUntil === null && typeof parsed.lockoutUntil === 'number'
+      ? 0
+      : Number(parsed.attempts) || 0;
+    return { attempts, lockoutUntil };
+  } catch {
+    return { attempts: 0, lockoutUntil: null };
+  }
+}
+
+function writeAuthGuardState(scope: PortalScope, attempts: number, lockoutUntil: number | null): void {
+  try {
+    sessionStorage.setItem(getAuthGuardStorageKey(scope), JSON.stringify({ attempts, lockoutUntil }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface Toast {
   id: string;
@@ -17,6 +61,7 @@ interface Toast {
 }
 
 interface SimkasContextType {
+  portalScope: PortalScope;
   role: Role;
   currentUser: User;
   santris: Santri[];
@@ -32,6 +77,9 @@ interface SimkasContextType {
   isDbModalOpen: boolean;
   isLoginModalOpen: boolean;
   isLoggedIn: boolean;
+  failedLoginAttempts: number;
+  lockoutUntil: number | null;
+  loginError: string | null;
   setRole: (role: Role) => void;
   setCurrentView: (view: string) => void;
   setIsDbModalOpen: (open: boolean) => void;
@@ -116,25 +164,72 @@ const USERS: Record<Role, User> = {
 const SimkasContext = createContext<SimkasContextType | undefined>(undefined);
 
 export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(true);
+  const [portalScope, setPortalScope] = useState<PortalScope>(() => resolvePortalScope());
 
-  const [role, setRoleState] = useState<Role>(() => {
-    const saved = localStorage.getItem('simkas_role');
-    return (saved as Role) || 'admin';
-  });
+  const initialSession = useMemo(() => {
+    const scope = resolvePortalScope();
+    const loggedInFlag = localStorage.getItem('simkas_is_logged_in') === 'true';
+    const savedScope = localStorage.getItem('simkas_portal_scope');
+    const savedRole = localStorage.getItem('simkas_role');
+
+    if (loggedInFlag && savedScope === scope && isRoleAllowedInPortal(savedRole, scope)) {
+      return { isLoggedIn: true, role: savedRole };
+    }
+    return {
+      isLoggedIn: false,
+      role: (scope === 'pengurus' ? 'admin' : 'santri') as Role,
+    };
+  }, []);
+
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(initialSession.isLoggedIn);
+  const [role, setRoleState] = useState<Role>(initialSession.role);
 
   const [currentView, setCurrentView] = useState<string>('dashboard');
   const [isDbModalOpen, setIsDbModalOpen] = useState<boolean>(false);
-  
-  const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('login') === '1') {
-      // Hapus parameter dari URL agar refresh tidak buka modal lagi
-      window.history.replaceState({}, '', '/');
-      return true;
-    }
-    return false;
-  });
+
+  const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(() => !initialSession.isLoggedIn);
+
+  const initialGuard = useMemo(() => readAuthGuardState(resolvePortalScope()), []);
+  const [failedLoginAttempts, setFailedLoginAttempts] = useState<number>(initialGuard.attempts);
+  const [lockoutUntil, setLockoutUntil] = useState<number | null>(initialGuard.lockoutUntil);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  useEffect(() => {
+    syncPortalUrl(portalScope);
+
+    const handleRouteChange = () => {
+      const nextScope = resolvePortalScope(getActiveRoutePath());
+      setPortalScope(nextScope);
+      syncPortalUrl(nextScope);
+
+      const loggedInFlag = localStorage.getItem('simkas_is_logged_in') === 'true';
+      const savedScope = localStorage.getItem('simkas_portal_scope');
+      const savedRole = localStorage.getItem('simkas_role');
+
+      if (loggedInFlag && savedScope === nextScope && isRoleAllowedInPortal(savedRole, nextScope)) {
+        setIsLoggedIn(true);
+        setRoleState(savedRole);
+        setIsLoginModalOpen(false);
+      } else {
+        setIsLoggedIn(false);
+        setRoleState(nextScope === 'pengurus' ? 'admin' : 'santri');
+        setIsLoginModalOpen(nextScope !== 'unknown');
+      }
+
+      const guard = readAuthGuardState(nextScope);
+      setFailedLoginAttempts(guard.attempts);
+      setLockoutUntil(guard.lockoutUntil);
+      setLoginError(null);
+      setCurrentView('dashboard');
+    };
+
+    window.addEventListener('popstate', handleRouteChange);
+    window.addEventListener('hashchange', handleRouteChange);
+    return () => {
+      window.removeEventListener('popstate', handleRouteChange);
+      window.removeEventListener('hashchange', handleRouteChange);
+    };
+  }, [portalScope]);
   
   // Auto-migration to ensure all clients use updated roster (David Febrianto & Kelompok 4 PPL)
   const DATA_VERSION = 'v9_notif_revisi';
@@ -305,6 +400,10 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const setRole = (newRole: Role) => {
+    if (portalScope !== 'user' || newRole === 'admin') {
+      showToast('Akses peran Pengurus hanya tersedia melalui portal internal pengurus.', 'error');
+      return;
+    }
     lastPopupDismissedRoleRef.current = null;
     setRoleState(newRole);
     localStorage.setItem('simkas_role', newRole);
@@ -317,44 +416,82 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const login = (email: string, pass: string): boolean => {
+    if (portalScope === 'unknown') {
+      showToast('URL portal tidak valid.', 'error');
+      return false;
+    }
+
+    const now = Date.now();
+    const currentGuard = readAuthGuardState(portalScope);
+    if (currentGuard.lockoutUntil && now < currentGuard.lockoutUntil) {
+      const remainingSec = Math.ceil((currentGuard.lockoutUntil - now) / 1000);
+      const msg = `Terlalu banyak percobaan login gagal. Coba lagi dalam ${remainingSec} detik.`;
+      setLockoutUntil(currentGuard.lockoutUntil);
+      setLoginError(msg);
+      showToast(msg, 'error');
+      return false;
+    }
+
     const trimEmail = email.trim().toLowerCase();
-    
-    if (trimEmail === 'jauhari@trunojoyo.ac.id' && pass === 'admin123') {
-      lastPopupDismissedRoleRef.current = null;
-      setRoleState('admin');
-      setIsLoggedIn(true);
-      setIsLoginModalOpen(false);
-      localStorage.setItem('simkas_is_logged_in', 'true');
-      localStorage.setItem('simkas_role', 'admin');
-      showToast('Berhasil login sebagai Pengurus / Dosen (Admin) ✅', 'success');
-      return true;
+    let authenticatedRole: Role | null = null;
+    let successMsg = '';
+
+    if (portalScope === 'pengurus') {
+      if (trimEmail === 'jauhari@trunojoyo.ac.id' && pass === 'admin123') {
+        authenticatedRole = 'admin';
+        successMsg = 'Berhasil login sebagai Pengurus / Dosen (Admin) ✅';
+      }
+    } else if (portalScope === 'user') {
+      if ((trimEmail === 'david@santri.darutthalibin.id' || trimEmail === 'hanif@santri.darutthalibin.id') && pass === 'santri123') {
+        authenticatedRole = 'santri';
+        successMsg = 'Berhasil login sebagai Santri (David Febrianto) ✅';
+      } else if ((trimEmail === 'rahmat.wali@gmail.com' || trimEmail === 'abdullah.wali@gmail.com') && pass === 'ortu123') {
+        authenticatedRole = 'ortu';
+        successMsg = 'Berhasil login sebagai Wali Santri (Bpk. Rahmat) ✅';
+      }
     }
-    if ((trimEmail === 'david@santri.darutthalibin.id' || trimEmail === 'hanif@santri.darutthalibin.id') && pass === 'santri123') {
+
+    if (authenticatedRole) {
       lastPopupDismissedRoleRef.current = null;
-      setRoleState('santri');
+      setRoleState(authenticatedRole);
       setIsLoggedIn(true);
       setIsLoginModalOpen(false);
+      setCurrentView('dashboard');
+      setFailedLoginAttempts(0);
+      setLockoutUntil(null);
+      setLoginError(null);
+      writeAuthGuardState(portalScope, 0, null);
       localStorage.setItem('simkas_is_logged_in', 'true');
-      localStorage.setItem('simkas_role', 'santri');
-      showToast('Berhasil login sebagai Santri (David Febrianto) ✅', 'success');
-      return true;
-    }
-    if ((trimEmail === 'rahmat.wali@gmail.com' || trimEmail === 'abdullah.wali@gmail.com') && pass === 'ortu123') {
-      lastPopupDismissedRoleRef.current = null;
-      setRoleState('ortu');
-      setIsLoggedIn(true);
-      setIsLoginModalOpen(false);
-      localStorage.setItem('simkas_is_logged_in', 'true');
-      localStorage.setItem('simkas_role', 'ortu');
-      showToast('Berhasil login sebagai Wali Santri (Bpk. Rahmat) ✅', 'success');
+      localStorage.setItem('simkas_role', authenticatedRole);
+      localStorage.setItem('simkas_portal_scope', portalScope);
+      showToast(successMsg, 'success');
       return true;
     }
 
-    showToast('❌ Login Gagal: Alamat email atau kata sandi tidak sesuai!', 'error');
+    const nextAttempts = currentGuard.attempts + 1;
+    const nextLockout = nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS ? now + LOGIN_LOCKOUT_MS : null;
+    writeAuthGuardState(portalScope, nextAttempts, nextLockout);
+    setFailedLoginAttempts(nextAttempts);
+    setLockoutUntil(nextLockout);
+
+    const errMsg = nextLockout
+      ? `❌ Batas percobaan tercapai (${MAX_FAILED_LOGIN_ATTEMPTS}x gagal). Akses dikunci selama 30 detik.`
+      : portalScope === 'pengurus'
+        ? `❌ Autentikasi Pengurus gagal. Sisa percobaan: ${MAX_FAILED_LOGIN_ATTEMPTS - nextAttempts}x.`
+        : '❌ Login Gagal: Email atau kata sandi tidak sesuai untuk Portal Santri & Wali Santri!';
+
+    setLoginError(errMsg);
+    showToast(errMsg, 'error');
     return false;
   };
 
   const logout = () => {
+    localStorage.removeItem('simkas_is_logged_in');
+    localStorage.removeItem('simkas_role');
+    localStorage.removeItem('simkas_portal_scope');
+    setIsLoggedIn(false);
+    setIsDbModalOpen(false);
+    setIsLoginNotifPopupOpen(false);
     window.location.href = '/dashboard.html';
   };
 
@@ -376,8 +513,17 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   };
 
+  const requireAdminGuard = (): boolean => {
+    if (!isLoggedIn || portalScope !== 'pengurus' || role !== 'admin') {
+      showToast('Akses ditolak: tindakan ini khusus untuk Pengurus terautentikasi.', 'error');
+      return false;
+    }
+    return true;
+  };
+
   // CRUD Santri
   const addSantri = (newSantriData: Omit<Santri, 'id'>) => {
+    if (!requireAdminGuard()) return;
     const id = `s-${Date.now()}`;
     const newSantri: Santri = { id, ...newSantriData };
     setSantris(prev => [newSantri, ...prev]);
@@ -385,11 +531,13 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const updateSantri = (id: string, data: Partial<Santri>) => {
+    if (!requireAdminGuard()) return;
     setSantris(prev => prev.map(s => s.id === id ? { ...s, ...data } : s));
     showToast('Data santri berhasil diperbarui', 'success');
   };
 
   const deleteSantri = (id: string) => {
+    if (!requireAdminGuard()) return;
     const target = santris.find(s => s.id === id);
     setSantris(prev => prev.filter(s => s.id !== id));
     showToast(`Santri ${target?.name || ''} telah dihapus dari sistem`, 'warning');
@@ -397,6 +545,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Absensi
   const addAbsensi = (record: Omit<AbsensiRecord, 'id' | 'timestamp'>) => {
+    if (!requireAdminGuard()) return;
     const id = `ab-${Date.now()}`;
     const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
     setAbsensis(prev => [{ id, timestamp, ...record }, ...prev]);
@@ -404,6 +553,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const quickScanRFID = (santriNis: string, kegiatanId: string): boolean => {
+    if (!requireAdminGuard()) return false;
     const targetSantri = santris.find(s => s.nis === santriNis || s.name.toLowerCase().includes(santriNis.toLowerCase()));
     if (!targetSantri) {
       showToast('Santri tidak ditemukan! Periksa NIS atau Nama.', 'error');
@@ -451,6 +601,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const verifyIzin = (id: string, approve: boolean, catatan?: string) => {
+    if (!requireAdminGuard()) return;
     const status: 'disetujui' | 'ditolak' = approve ? 'disetujui' : 'ditolak';
     const target = perizinans.find(iz => iz.id === id);
     setPerizinans(prev => prev.map(iz => {
@@ -528,6 +679,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const verifyPembayaran = (id: string, valid: boolean, catatan?: string) => {
+    if (!requireAdminGuard()) return;
     const status: 'lunas' | 'gagal' = valid ? 'lunas' : 'gagal';
     const target = keuangans.find(ke => ke.id === id);
     setKeuangans(prev => prev.map(ke => {
@@ -585,6 +737,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Kedisiplinan & Pelanggaran Santri
   const addPelanggaran = (record: Omit<PelanggaranRecord, 'id'>) => {
+    if (!requireAdminGuard()) return;
     const id = `pel-${Date.now()}`;
     const newRecord: PelanggaranRecord = { id, ...record };
     setPelanggarans(prev => [newRecord, ...prev]);
@@ -639,6 +792,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const updateStatusHukuman = (id: string, status: StatusHukuman, catatan?: string) => {
+    if (!requireAdminGuard()) return;
     const target = pelanggarans.find(p => p.id === id);
     setPelanggarans(prev => prev.map(p => {
       if (p.id === id) {
@@ -690,12 +844,14 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const deletePelanggaran = (id: string) => {
+    if (!requireAdminGuard()) return;
     setPelanggarans(prev => prev.filter(p => p.id !== id));
     showToast('Catatan pelanggaran santri telah dihapus', 'info');
   };
 
   // Kas Operasional Pesantren
   const addKasOperasional = (record: Omit<KasOperasional, 'id'>) => {
+    if (!requireAdminGuard()) return;
     const id = `kas-${Date.now()}`;
     const newKas: KasOperasional = { id, ...record };
     setKasOperasionals(prev => [newKas, ...prev]);
@@ -703,6 +859,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const deleteKasOperasional = (id: string) => {
+    if (!requireAdminGuard()) return;
     setKasOperasionals(prev => prev.filter(k => k.id !== id));
     showToast('Transaksi kas operasional telah dihapus', 'info');
   };
@@ -727,6 +884,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const resetDatabase = () => {
+    if (!requireAdminGuard()) return;
     setSantris(INITIAL_SANTRI);
     setKegiatans(INITIAL_KEGIATAN);
     setAbsensis(INITIAL_ABSENSI);
@@ -753,6 +911,7 @@ export const SimkasProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const importDatabaseJson = (jsonStr: string): boolean => {
+    if (!requireAdminGuard()) return false;
     try {
       const data = JSON.parse(jsonStr);
       if (data.santris && Array.isArray(data.santris)) setSantris(data.santris);
@@ -896,6 +1055,7 @@ INSERT INTO \`santri\` (\`id_santri\`, \`nis\`, \`nama\`, \`kamar\`, \`angkatan\
 
   return (
     <SimkasContext.Provider value={{
+      portalScope,
       role,
       currentUser,
       santris,
@@ -916,6 +1076,9 @@ INSERT INTO \`santri\` (\`id_santri\`, \`nis\`, \`nama\`, \`kamar\`, \`angkatan\
       isDbModalOpen,
       isLoginModalOpen,
       isLoggedIn,
+      failedLoginAttempts,
+      lockoutUntil,
+      loginError,
       setRole,
       setCurrentView,
       setIsDbModalOpen,

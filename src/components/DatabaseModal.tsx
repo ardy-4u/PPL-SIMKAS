@@ -3,12 +3,12 @@ import { useSimkas } from '../context/SimkasContext';
 import { Database, Download, Upload, RotateCcw, Copy, Check, FileText, Server, AlertTriangle } from 'lucide-react';
 
 export const DatabaseModal: React.FC = () => {
-  const { isDbModalOpen, setIsDbModalOpen, resetDatabase, exportDatabaseJson, importDatabaseJson, getMysqlSchemaSql, showToast } = useSimkas();
+  const { role, isDbModalOpen, setIsDbModalOpen, resetDatabase, exportDatabaseJson, importDatabaseJson, getMysqlSchemaSql, showToast } = useSimkas();
   const [activeTab, setActiveTab] = useState<'status' | 'sql' | 'backup'>('status');
   const [copiedSql, setCopiedSql] = useState(false);
   const [jsonInput, setJsonInput] = useState('');
 
-  if (!isDbModalOpen) return null;
+  if (!isDbModalOpen || role !== 'admin') return null;
 
   const handleCopySql = () => {
     navigator.clipboard.writeText(getMysqlSchemaSql());
