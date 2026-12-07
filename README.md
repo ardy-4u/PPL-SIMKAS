@@ -16,9 +16,9 @@ Proyek Perangkat Lunak (PPL) & Prototipe Sistem Manajemen Santri Berbasis Web.
 ## 🚀 Fitur Utama Sistem
 1. **Portal Utama & Profil Pesantren (Tanpa Login):**
    - Visi Misi, Sejarah, Fasilitas Pondok, Jadwal Kegiatan Harian, dan Struktur Pengurus.
-2. **Dashboard & Multi-Role Authentication:**
-   - Role Pengurus / Admin (Lurah Pondok & Bendahara) dan Role Santri / Wali Santri.
-   - Portal login dengan validasi username & password.
+2. **Dashboard & Multi-Role Authentication (URL Terpisah):**
+   - **Portal Santri & Wali Santri (`/portal`):** Login khusus untuk peran Santri aktif dan Orang Tua / Wali Santri (tanpa opsi akses atau tautan ke halaman pengurus).
+   - **Portal Khusus Pengurus (`/panel-pengurus-dt`):** Jalur URL terpisah untuk Pengurus / Admin (dapat dikustomisasi melalui environment variable `VITE_ADMIN_PORTAL_PATH`), dilengkapi proteksi brute-force (lockout sementara setelah 5x gagal) dan isolasi sesi.
 3. **Presensi Kegiatan Santri Real-Time:**
    - Rekapitulasi absensi otomatis berbasis RFID / input manual pengurus.
    - Bar persentase kehadiran real-time.
